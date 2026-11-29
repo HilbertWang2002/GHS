@@ -18,6 +18,14 @@ systemctl --user status ghs.service
 
 手动运行时，`ghs daemon` 在前台启动服务，`ghs daemon --detach` 在后台启动并在 socket 就绪后返回 PID，日志写入数据目录的 `daemon.log`。同一数据目录同时只允许一个 daemon。
 
+### 实验 cgroup 隔离
+
+运行实验需要 Linux cgroup v2、可连接的 systemd 用户管理器，以及 PATH 中的 `busctl` 和 `systemctl`。每次 stage 执行（attempt）启动前，runner 会通过用户管理器创建 `app.slice/ghs-attempt-<attempt-id>.scope`，迁入并确认 cgroup 归属后才启动实验。runner、训练进程及其 workers 共用该 scope；不同 attempt 和 `ghs.service` 分属独立 cgroup，重试使用新的 scope。创建或确认失败时记录明确的失败原因，不启动实验，也不退回共享 cgroup。
+
+每个 scope 的 `MemoryHigh`、`MemoryMax` 均为无限制，不设置实验内存预算。共同父级的限制仍然有效，整机内存压力下 oomd 仍可能连续终止多个实验；这里隔离的是每次整组终止的范围，不保证内存不足时其他实验必然存活。scope 内所有进程退出后由 systemd 回收。若 runner 也被 SIGKILL，无法留下退出记录，GHS 继续使用现有 `needs_review` 流程保留资源预留，核查后执行 `recover`。
+
+升级后新启动的 attempt 使用独立 scope，已经运行的旧 attempt 不会自动迁移。可通过 `systemctl --user status ghs-attempt-<attempt-id>.scope` 和 `/proc/<PID>/cgroup` 检查归属。
+
 ```sh
 ghs submit experiments/sha256.json --request-id sha256-check-1
 ghs list --project sha256
@@ -195,7 +203,7 @@ cargo test --locked &&
 
 ## 验证
 
-`cargo test --locked` 运行字节边界测试和使用临时数据库、独立 socket、真实子进程的集成测试。真实 GPU 验收需要显式选择一张空闲测试卡、Python 3 和 CUDA 驱动。测试在该卡上短时申请约 6% 显存，验证内外部进程同卡、阈值热更新、恢复、取消及队列重新分配。
+`cargo test --locked` 运行字节边界测试和使用临时数据库、独立 socket、真实子进程的集成测试；集成测试同样需要 cgroup v2 和可用的 systemd 用户管理器，会创建真实的临时 scope，验证独立分组、整组 SIGKILL 隔离、重启接管，以及用户总线不可用时明确失败。真实 GPU 验收需要显式选择一张空闲测试卡、Python 3 和 CUDA 驱动。测试在该卡上短时申请约 6% 显存，验证内外部进程同卡、阈值热更新、恢复、取消及队列重新分配。
 
 ```sh
 GHS_TEST_GPU_UUID="GPU-实际测试设备UUID" cargo test --locked --test service live_gpu_ownership_threshold_and_recovery -- --ignored

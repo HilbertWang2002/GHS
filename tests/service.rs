@@ -184,6 +184,145 @@ fn attempt(r: &Value, stage: usize, n: usize) -> &str {
         .as_str()
         .unwrap()
 }
+
+#[test]
+fn attempt_cgroups_isolate_group_kills_and_survive_daemon_restart() {
+    let mut s = Service::new();
+    s.configure(2, None, 5);
+    let script = r#"cat /proc/self/cgroup > "$GHS_OUTPUT_DIR/cgroup"; setsid sleep 60 & echo $! > "$GHS_OUTPUT_DIR/child"; wait"#;
+    let receipt = s.submit(
+        "scopes",
+        &manifest(json!([
+            {"name":"first","stages":[stage("hold",script)]},
+            {"name":"second","stages":[stage("hold",script)]}
+        ])),
+    );
+    let mut units = Vec::new();
+    let mut children = Vec::new();
+    for index in 0..2 {
+        let live = s.wait(rid(&receipt, index), |r| {
+            r["stages"][0]["state"] == "running"
+                && Path::new(r["stages"][0]["attempts"][0]["directory"].as_str().unwrap())
+                    .join("artifacts/child")
+                    .exists()
+        });
+        let a = &live["stages"][0]["attempts"][0];
+        let dir = Path::new(a["directory"].as_str().unwrap());
+        let unit = format!("ghs-attempt-{}.scope", attempt(&live, 0, 0));
+        let group = fs::read_to_string(dir.join("artifacts/cgroup")).unwrap();
+        assert!(
+            group.trim().ends_with(&format!("/app.slice/{unit}")),
+            "{group}"
+        );
+        let identity: Value = read_json(&dir.join("identity.json")).unwrap();
+        let runner = identity["pid"].as_u64().unwrap();
+        assert_eq!(
+            fs::read_to_string(format!("/proc/{runner}/cgroup")).unwrap(),
+            group
+        );
+        let child = fs::read_to_string(dir.join("artifacts/child"))
+            .unwrap()
+            .trim()
+            .to_owned();
+        assert_eq!(
+            fs::read_to_string(format!("/proc/{child}/cgroup")).unwrap(),
+            group
+        );
+        let path = Path::new("/sys/fs/cgroup").join(group.trim().strip_prefix("0::/").unwrap());
+        for setting in ["memory.high", "memory.max"] {
+            assert_eq!(
+                fs::read_to_string(path.join(setting)).unwrap().trim(),
+                "max"
+            );
+        }
+        assert_ne!(
+            fs::read_to_string(format!("/proc/{}/cgroup", s.child.as_ref().unwrap().id())).unwrap(),
+            group
+        );
+        units.push(unit);
+        children.push(child);
+    }
+    assert_ne!(units[0], units[1]);
+    s.stop();
+    s.start();
+    for index in 0..2 {
+        s.state(rid(&receipt, index), "running");
+    }
+    // Exercise a real whole-cgroup SIGKILL without putting the host under OOM.
+    let killed = Command::new("systemctl")
+        .args(["--user", "kill", "--signal=KILL", &units[0]])
+        .output()
+        .unwrap();
+    assert!(
+        killed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&killed.stderr)
+    );
+    s.state(rid(&receipt, 0), "needs_review");
+    if let Ok(p) = ghs::process::stat(children[0].parse().unwrap()) {
+        assert!(p.state == 'Z' || p.state == 'X');
+    }
+    let survivor = s.state(rid(&receipt, 1), "running");
+    assert_eq!(
+        fs::read_to_string(format!("/proc/{}/comm", children[1]))
+            .unwrap()
+            .trim(),
+        "sleep"
+    );
+    s.cli(&["cancel", attempt(&survivor, 0, 0)]);
+    s.state(rid(&receipt, 1), "cancelled");
+    assert!(!Path::new(&format!("/proc/{}", children[1])).exists());
+}
+
+#[test]
+fn unavailable_user_bus_fails_before_starting_workload() {
+    use std::os::unix::process::CommandExt;
+    let s = Service::new();
+    let receipt = s.submit(
+        "template",
+        &manifest(json!([
+            {"name":"template","stages":[stage("done","true")]}
+        ])),
+    );
+    let done = s.state(rid(&receipt, 0), "succeeded");
+    let source = Path::new(
+        done["stages"][0]["attempts"][0]["directory"]
+            .as_str()
+            .unwrap(),
+    );
+    let mut spec: Value = read_json(&source.join("attempt.json")).unwrap();
+    spec["attempt_id"] = json!(id().unwrap());
+    let dir = s.root.join("no-bus");
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir(dir.join("artifacts")).unwrap();
+    spec["stage"]["command"] = json!(["touch", dir.join("workload-started")]);
+    write_json(&dir.join("attempt.json"), &spec).unwrap();
+    let mut runner = Command::new(env!("CARGO_BIN_EXE_ghs"));
+    runner.args(["runner", dir.to_str().unwrap()]).env(
+        "DBUS_SESSION_BUS_ADDRESS",
+        format!("unix:path={}/missing-bus", s.root.display()),
+    );
+    unsafe {
+        runner.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let result = runner.output().unwrap();
+    assert!(!result.status.success());
+    let exit: Value = read_json(&dir.join("exit.json")).unwrap();
+    assert!(
+        exit["error"]
+            .as_str()
+            .unwrap()
+            .contains("isolate attempt cgroup")
+    );
+    assert!(!dir.join("workload-started").exists());
+    assert!(!dir.join("identity.json").exists());
+}
+
 #[test]
 fn recover_priority_cancel_and_retry() {
     let mut s = Service::new();

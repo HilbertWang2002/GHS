@@ -111,6 +111,73 @@ fn wait_tree(main: i32, dir: &Path) -> Result<(i32, bool)> {
         }
     }
 }
+
+// Move the runner before it forks the workload, so every descendant inherits
+// this attempt's scope. A sibling scope survives scheduler service restarts.
+fn enter_attempt_scope(attempt_id: &str) -> Result<()> {
+    let unit = format!("ghs-attempt-{attempt_id}.scope");
+    let pid = std::process::id().to_string();
+    let reply = Command::new("busctl")
+        .args([
+            "--user",
+            "call",
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager",
+            "StartTransientUnit",
+            "ssa(sv)a(sa(sv))",
+            &unit,
+            "fail",
+            "6",
+            "Description",
+            "s",
+            &format!("GHS attempt {attempt_id}"),
+            "Slice",
+            "s",
+            "app.slice",
+            "CollectMode",
+            "s",
+            "inactive-or-failed",
+            "PIDs",
+            "au",
+            "1",
+            &pid,
+            "MemoryHigh",
+            "t",
+            "18446744073709551615",
+            "MemoryMax",
+            "t",
+            "18446744073709551615",
+            "0",
+        ])
+        .output()
+        .context("create attempt cgroup: execute busctl --user")?;
+    ensure!(
+        reply.status.success(),
+        "create {unit}: {}",
+        String::from_utf8_lossy(&reply.stderr).trim()
+    );
+    // StartTransientUnit returns a job path, not completion. Wait for systemd
+    // to finish activating the scope before checking placement or launching.
+    let reply = Command::new("systemctl")
+        .args(["--user", "start", &unit])
+        .output()
+        .context("wait for attempt cgroup: execute systemctl --user")?;
+    ensure!(
+        reply.status.success(),
+        "activate {unit}: {}",
+        String::from_utf8_lossy(&reply.stderr).trim()
+    );
+    let membership = fs::read_to_string("/proc/self/cgroup")?;
+    ensure!(
+        membership
+            .lines()
+            .any(|line| line.starts_with("0::/") && line.ends_with(&format!("/{unit}"))),
+        "runner did not enter cgroup v2 scope {unit}: {membership}"
+    );
+    Ok(())
+}
+
 pub fn run(dir: &Path) -> Result<()> {
     let a: Attempt = read_json(&dir.join("attempt.json"))?;
     ensure!(a.version == 1, "unsupported attempt version");
@@ -119,6 +186,22 @@ pub fn run(dir: &Path) -> Result<()> {
         unsafe { libc::getsid(0) } == pid as i32,
         "runner requires its own session"
     );
+    if let Err(e) = enter_attempt_scope(&a.attempt_id) {
+        write_json(
+            &dir.join("exit.json"),
+            &Exit {
+                version: 1,
+                attempt_id: a.attempt_id.clone(),
+                code: None,
+                signal: None,
+                cancelled: false,
+                finished_at: now(),
+                missing_artifacts: vec![],
+                error: Some(format!("isolate attempt cgroup: {e:#}")),
+            },
+        )?;
+        return Err(e);
+    }
     if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } < 0 {
         return Err(io::Error::last_os_error().into());
     }
